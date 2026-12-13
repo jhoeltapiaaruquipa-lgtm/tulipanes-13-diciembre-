@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tulipanes del corazón</title>
+<meta name="claude:search" content="Regalo interactivo: una caja que se abre y hace florecer tulipanes de partículas en un jardín nocturno. Permite cambiar colores, ver arte ASCII y escuchar una caja de música.">
+<style>
+:root{color-scheme:dark;--cielo:#04060e;--tinta:#fff2f9;--rosa:#ffc2e2;--borde:#38405a;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+*{box-sizing:inherit;margin:0}
+html,body{height:100%}
+body{background:var(--cielo);color:var(--tinta);font-family:Georgia,"Times New Roman",serif;display:flex;flex-direction:column;overflow:hidden}
+main{flex:1;position:relative;min-height:0}
+canvas{width:100%;height:100%;display:block;touch-action:none}
+header{position:absolute;top:12px;left:16px;right:16px;text-align:center;pointer-events:none;opacity:0;transition:opacity 2s}
+h1{font-size:clamp(1.6rem,5vw,2.4rem);font-weight:400;color:var(--rosa)}
+header p{font-style:italic;max-width:34rem;margin:6px auto;line-height:1.45;font-size:clamp(.85rem,2.5vw,1rem)}
+nav{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;padding:8px}
+button{font:inherit;font-size:.85rem;background:none;color:var(--tinta);border:1px solid var(--borde);border-radius:20px;padding:6px 12px;cursor:pointer}
+button:focus-visible{outline:2px solid var(--rosa)}
+.color{width:32px;height:32px;padding:0}
+</style>
+</head>
+<body>
+<main>
+  <canvas id="c" tabindex="0" aria-label="Jardín de tulipanes. Pulsa Enter para abrir el regalo."></canvas>
+  <header id="txt">
+    <h1 id="titulo"></h1>
+    <p id="msg"></p>
+  </header>
+</main>
+<nav id="nav"></nav>
+<script>
+"use strict";
+// ====== PERSONALIZA AQUÍ ======
+const TITULO = "Para ti";
+const MENSAJE = "Estos tulipanes no se marchitan y tampoco necesitan agua, solo llegar a ti para sacarte una sonrisa. Te deseo un día muy bonito y lleno de buenos momentos.";
+// ==============================
+
+const H = 840, TAU = Math.PI * 2;
+const cv = document.getElementById("c"), g = cv.getContext("2d", { willReadFrequently: true });
+let W = 1120;
+
+// ---------- utilidades ----------
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const easeOut = x => 1 - (1 - clamp(x)) ** 3;
+const mix = (a, b, t) => a.map((v, i) => (v + (b[i] - v) * clamp(t)) | 0);
+const rgb = (c, a = 1) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+const rand = (a, b) => a + Math.random() * (b - a);
+const normal = s => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(TAU * Math.random()) * s;
+const arr = (n, f) => Float32Array.from({ length: n }, f);
+function disco(x, y, r, color) { g.fillStyle = color; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill(); }
+function corazon(a) {
+  return [16 * Math.sin(a) ** 3, -(13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a))];
+}
+
+// ---------- paletas: sombra, medio, luz, destello, polen, aura ----------
+const PALETAS = [
+  ["Rosa Aurora",     [138,18,78],   [245,68,148],  [255,194,226], [255,242,249], [255,224,118], [48,16,36]],
+  ["Rojo Carmesí",    [132,12,26],   [236,44,66],   [255,172,186], [255,234,238], [255,215,95],  [46,14,20]],
+  ["Lila Estelar",    [84,28,152],   [168,86,246],  [226,190,255], [248,236,255], [255,232,140], [30,16,52]],
+  ["Dorado Solar",    [152,88,8],    [246,174,34],  [255,236,148], [255,252,224], [255,130,45],  [46,34,12]],
+  ["Blanco Luna",     [108,122,148], [198,214,238], [242,248,255], [255,255,255], [255,218,110], [22,30,46]],
+  ["Coral Atardecer", [154,42,24],   [252,102,68],  [255,198,172], [255,242,232], [255,228,115], [48,20,16]]
+].map(([nombre, sombra, medio, luz, destello, polen, aura]) => ({ nombre, sombra, medio, luz, destello, polen, aura }));
+
+// ---------- estado ----------
+const E = { abierto: false, T: 0, t: 0, life: .03, pausa: false, eterna: true, ramo: true, ascii: false,
+  musica: true, paleta: PALETAS[0], viento: 0, mx: -999, my: -999 };
+let chispas = [], fugaz = null;
+
+// ---------- estampado aditivo de partículas ----------
+let pix, PH;
+const VECINOS = [[0,0,.68],[-1,0,.2],[1,0,.2],[0,-1,.2],[0,1,.2],[-1,-1,.07],[1,-1,.07],[-1,1,.07],[1,1,.07]];
+function punto(x, y, c0, c1, c2, m, halo) {
+  const ix = clamp(x | 0, 1, W - 2), iy = clamp(y | 0, 1, PH - 2);
+  m = clamp(m);
+  const a = Math.min(m / .65, 1), b = clamp((m - .65) / .35), k = .24 + .76 * m;
+  const r = (c0[0] + (c1[0] - c0[0]) * a + (c2[0] - c1[0]) * b) * k;
+  const gr = (c0[1] + (c1[1] - c0[1]) * a + (c2[1] - c1[1]) * b) * k;
+  const bl = (c0[2] + (c1[2] - c0[2]) * a + (c2[2] - c1[2]) * b) * k;
+  for (let n = 0, fin = halo ? 9 : 5; n < fin; n++) {
+    const v = VECINOS[n], i = ((iy + v[1]) * W + ix + v[0]) * 4;
+    pix[i] += (r * v[2]) | 0;
+    pix[i + 1] += (gr * v[2]) | 0;
+    pix[i + 2] += (bl * v[2]) | 0;
+  }
+}
+
+// ---------- modelo botánico (diseño original sin cambios) ----------
+class Tulipan {
+  constructor(cfg, d) {
+    this.c = cfg;
+    const n = (min, base) => Math.max(min, (base * d) | 0);
+    const signo = p => () => { const v = rand(-1, 1); return Math.sign(v) * Math.abs(v) ** p; };
+    let N = n(250, 650);
+    this.raiz = Array.from({ length: N }, () => [(Math.random() * 7) | 0, Math.random() ** .8, normal(1.4)]);
+    N = n(900, 2900);
+    this.tallo = Array.from({ length: N }, () => [Math.random(), Math.abs(normal(1.45)), rand(0, TAU)]);
+    N = n(1400, 4400);
+    const w = signo(.88);
+    this.hoja = Array.from({ length: N }, (_, i) => [i < (N >> 1) ? -1 : 1, Math.random() ** .82, w(), normal(1.05)]);
+    N = n(4500, 15500);
+    const v = signo(.9);
+    this.pet = Array.from({ length: N }, () => [(Math.random() * 6) | 0, Math.random() ** .74, v(), normal(1.15)]);
+    N = n(220, 680);
+    this.est = Array.from({ length: N }, () => [(Math.random() * 6) | 0, Math.random(), normal(.9)]);
+    N = n(140, 380);
+    this.caido = Array.from({ length: N }, () => [normal(44), rand(-85, -8), rand(0, TAU), rand(16, 46), rand(.85, 1.35)]);
+  }
+
+  dibujar(vientoG) {
+    const c = this.c, p = c.paleta || E.paleta, t = E.t;
+    const life = (E.life + c.desfase + 1) % 1;
+    const semilla = 1 - smooth(.06, .18, life);
+    const raizVis = smooth(.03, .16, life) * (1 - smooth(.32, .52, life));
+    const brotes = smooth(.1, .28, life);
+    const crece = easeOut(smooth(.14, .44, life));
+    const abre = easeOut(smooth(.33, .68, life));
+    const mar = smooth(.74, .92, life), ren = smooth(.9, .995, life);
+    const flor = abre * (1 - .26 * mar) * (1 - .78 * ren);
+    const pS = mix(p.sombra, [68,64,72], mar * .78), pM = mix(p.medio, [128,122,134], mar * .74), pL = mix(p.luz, [182,176,188], mar * .68);
+    const tS = mix([16,78,42], [48,56,52], mar * .65), tM = mix([36,168,88], [92,102,96], mar * .65), tL = mix([115,245,158], [144,156,148], mar * .65);
+    const cx = W / 2 + c.x, base = H * .78 + c.y, esc = c.escala;
+
+    let empuje = 0;
+    const dx = cx - E.mx, dy = base - c.alto * .7 - E.my, dist = Math.hypot(dx, dy);
+    if (dist < 240 && dist > 1) empuje = dx / dist * 24 * (1 - dist / 240) ** 1.5;
+    const brisa = vientoG * c.freq + Math.sin(t * 1.45 + c.fase) * 10.5 + Math.cos(t * .85 + c.fase * .7) * 4.5 + c.incl + empuje + mar * 28;
+    const alto = c.alto * crece * (1 - .1 * mar) * (1 - .68 * ren);
+
+    // raíces y semilla
+    if (raizVis > .02) for (const [id, u, j] of this.raiz) {
+      const ang = (id - 3) * .34 + Math.sin(u * 4 + id) * .18, L = (36 + 18 * (id % 3)) * raizVis;
+      punto(cx + Math.sin(ang) * u ** 1.15 * L + j, base + 4 + Math.cos(ang * .7) * u * L * .85,
+        [38,32,26], [62,54,44], tM, clamp(.25 + .55 * (1 - u), .1, .9) * raizVis, false);
+    }
+    if (semilla > .02) {
+      const r = Math.max(4, (13 * semilla * (.86 + .16 * Math.sin(t * 5.2 + c.fase))) | 0);
+      const R = r * 3, col = [tL, p.destello];
+      for (let y = -R; y <= R; y++) for (let x = -R; x <= R; x++) {
+        const d = Math.hypot(x, y);
+        if (d > R) continue;
+        const k = d <= r ? 1 : 0, f = semilla * (k ? .76 : .29);
+        const i = (((base + y) | 0) * W + ((cx + x) | 0)) * 4;
+        for (let q = 0; q < 3; q++) pix[i + q] += col[k][q] * f;
+      }
+    }
+
+    // tallo
+    if (alto > 2) for (const [u, r, a] of this.tallo) {
+      const yl = u * alto, gr = (1 - .3 * u) * esc;
+      const curva = u ** 1.48 * brisa + 7.5 * Math.sin(yl / 88 - t * 2 + c.fase) * u;
+      punto(cx + curva + r * gr * Math.cos(a), base - yl + r * gr * Math.sin(a) * .42,
+        tS, tM, tL, clamp(.32 + .48 * Math.cos(a - .55) + .16 * u, .12, .96), true);
+    }
+    const topX = cx + brisa + 7.5 * Math.sin(alto / 88 - t * 2 + c.fase) * crece, topY = base - alto;
+
+    // hojas lanceoladas
+    if (brotes > .02 && ren < .95) {
+      const largo = 142 * esc * brotes * (1 - .18 * mar) * (1 - .68 * ren);
+      const nerv = mar < .35 ? [158,255,185] : tL;
+      for (const [lado, s, w, j] of this.hoja) {
+        const ancho = Math.sin(s ** .84 * Math.PI) ** .78 * 29 * esc * brotes || 0;
+        const fr = lado < 0 ? .21 : .37;
+        const arqueo = lado * Math.sin(s * Math.PI * .58) ** .9 * largo * .82;
+        const caida = -s * largo * .63 + s ** 2.15 * (29 + mar * 25);
+        const vaiven = Math.sin(s * 3.1 - t * 1.85 + lado + c.fase) * 4.5 * s * brotes + s ** 1.6 * brisa * .45;
+        punto(cx + fr ** 1.48 * brisa + arqueo + w * ancho * .56 + vaiven + j,
+          base - alto * fr + caida + w * w * 5.2 * s,
+          tS, tM, nerv, clamp(.26 + .52 * s + Math.exp(-((w / .24) ** 2)) * .38, .1, 1), true);
+      }
+    }
+
+    // estambres y pistilo
+    if (flor > .28) {
+      const vis = smooth(.28, .65, flor), altoE = (38 + 14 * flor) * esc * vis;
+      for (const [id, u, j] of this.est) {
+        const a = id / 6 * TAU + t * .18 + c.fase, r = (4 + 9 * u ** 1.3) * esc * vis;
+        punto(topX + Math.sin(a) * r + j, topY - u * altoE - Math.cos(a) * r * .25 + j * .6,
+          tM, p.polen, p.destello, clamp(.35 + .65 * u ** 1.4, .2, 1), true);
+      }
+    }
+
+    // copa de 6 pétalos
+    if (flor > .02) {
+      const latido = 1 + .022 * Math.sin(t * 2.4 + c.fase);
+      const altoC = (90 + 23 * flor) * esc * latido * (1 - .15 * mar);
+      const chispa = !E.pausa && c.principal && life >= .42 && life <= .78 && Math.random() < .34
+        ? (Math.random() * this.pet.length) | 0 : -1;
+      this.pet.forEach(([id, u, v, j], n) => {
+        const dentro = id % 2 === 1, a = id / 6 * TAU + t * .15 + c.fase * .4;
+        const perfil = Math.sin(u * Math.PI * .94 + .08) ** .62 * (1 - .11 * u ** 3);
+        const muesca = -3.8 * u ** 4 * (1 - v * v);
+        const px = v * (26 + 21 * flor) * esc * perfil + Math.sin(t * 2 + id * 1.1) * 2 * u;
+        const py = -u * altoC + v * v * (9.5 + 5 * u) * esc + muesca * esc + mar * u * u * 34 * esc;
+        const pz = (1 - v * v * .55) * (10 + 16 * u) * (.4 + .6 * flor) * esc;
+        const apert = (.14 + .48 * flor) * (dentro ? .64 : 1) + mar * .42;
+        const radial = u ** 1.25 * (18 + 46 * apert) * esc;
+        const sa = Math.sin(a), ca = Math.cos(a);
+        const fx = topX + sa * (radial + pz * .35) + ca * px * (.35 + .65 * Math.abs(ca)) + j;
+        const fy = topY + py * (1 - .12 * Math.abs(sa) * flor) - ca * radial * .18 + j * .7;
+        const tono = (dentro ? .52 : .24) + .18 * (.5 + .5 * ca) + .45 * u ** 1.1 - .22 * Math.abs(v) ** 1.5;
+        punto(fx, fy, pS, pM, pL, clamp(tono, .05, 1), true);
+        if (n === chispa) chispas.push(new Chispa(fx, fy, p.destello, .95));
+      });
+    }
+
+    // pétalos caídos
+    if (mar > .05 || ren > .05) {
+      const inten = Math.max(mar, ren), prog = clamp((life - .74) / .26);
+      for (const [x0, y0, f, amp, vel] of this.caido) {
+        const y = topY + y0 + (prog * vel) ** 1.28 * (H - topY + 35);
+        if (y < H - 14) punto(topX + x0 * inten + Math.sin(t * 1.9 + f) * amp + vientoG * prog * 1.4, y,
+          pS, pM, pL, .58 * inten, false);
+      }
+    }
+  }
+}
+
+const cfg = (x, y, alto, escala, fase, freq, incl, desfase, paleta, principal) =>
+  ({ x, y, alto, escala, fase, freq, incl, desfase, paleta, principal });
+const central = new Tulipan(cfg(0, 0, 275, 1.05, 0, 1, 0, 0, null, true), 1);
+// 7 tulipanes en abanico: x, y, alto, escala, fase, viento, inclinación, desfase, color
+const ramo = [
+  [-140, 14, 175, .72, .6, .9, -112, 0, 5],
+  [140, 14, 180, .72, 3.4, .9, 112, 0, 4],
+  [-95, 12, 255, .82, 1.1, .92, -74, 0, 2],
+  [95, 10, 260, .82, 2.3, .95, 74, 0, 3],
+  [-48, 8, 198, .76, 4.2, .94, -38, 0, 1],
+  [48, 8, 204, .76, 5.1, .96, 38, 0, 0]
+].map(([x, y, alto, esc, fase, freq, incl, des, col]) =>
+  new Tulipan(cfg(x, y, alto, esc, fase, freq, incl, des, PALETAS[col], false), .5));
+ramo.push(central);
+
+// ---------- relleno de follaje y florecitas en la base ----------
+const follaje = Array.from({ length: 110 }, () => {
+  const x = rand(-160, 160), centro = 1 - Math.abs(x) / 200;
+  return [x, rand(30, 120) * centro, x * .22 + rand(-28, 28), rand(0, TAU)];
+});
+const florecitas = Array.from({ length: 75 }, (_, i) => {
+  const x = rand(-162, 162);
+  return [x, rand(6, 85) * (1 - Math.abs(x) / 230), rand(3.5, 7), i % 5, rand(0, TAU)];
+});
+const crecimiento = () => E.abierto ? smooth(.1, .5, E.life) * (1 - smooth(.9, .995, E.life)) : 0;
+
+function monticulo() {
+  const k = crecimiento(), y = H * .78 + 16;
+  if (k <= 0) return;
+  for (let i = -5; i <= 5; i++) disco(W / 2 + i * 28, y, (44 - Math.abs(i) * 3.5) * k, "#0c3a24");
+}
+
+function relleno(viento) {
+  const k = crecimiento(), base = H * .78 + 18;
+  if (k <= 0) return;
+  for (const [x, alto, curva, f] of follaje) {
+    const vaiven = Math.sin(E.t * 1.6 + f) * 3 + viento * .12;
+    for (let n = 0; n < 46; n++) {
+      const u = n / 45, ancho = Math.sin(u * Math.PI) * 5;
+      for (let l = -1; l <= 1; l++)
+        punto(W / 2 + x + (curva + vaiven) * u * u * k + l * ancho, base - alto * u * k,
+          [16,78,42], [36,168,88], [115,245,158], .2 + .55 * u - .12 * Math.abs(l), false);
+    }
+  }
+  const colores = [PALETAS[0], PALETAS[2], PALETAS[3], PALETAS[4], PALETAS[5]];
+  for (const [x, alto, r, c, f] of florecitas) {
+    const p = colores[c], cx = W / 2 + x + Math.sin(E.t * 1.4 + f) * 2, cy = base - alto * k;
+    for (let n = 0; n < 40; n++) {
+      const a = n * 2.4, d = Math.sqrt(n / 40) * r * k * (1 + .35 * Math.cos(5 * a));
+      punto(cx + Math.cos(a) * d, cy + Math.sin(a) * d, p.sombra, p.medio, p.luz, .4 + .5 * n / 40, false);
+    }
+    punto(cx, cy, p.polen, p.polen, p.destello, 1, true);
+  }
+}
+
+// ---------- chispas y atmósfera ----------
+class Chispa {
+  constructor(x, y, color, vel = 1, radio = 2.4) {
+    const a = rand(0, TAU), v = rand(12, 44) * vel;
+    Object.assign(this, { x, y, color, vx: Math.cos(a) * v, vy: Math.sin(a) * v - rand(8, 22) * vel,
+      vida: 1, dec: rand(.65, 1.35), r: rand(1.4, radio), fase: rand(0, TAU) });
+  }
+  mover(dt, viento) {
+    this.x += (this.vx + viento * .35) * dt; this.y += this.vy * dt;
+    this.vx *= .985; this.vy += 16 * dt; this.vida -= this.dec * dt;
+  }
+  dibujar() {
+    const a = clamp(this.vida * (.72 + .28 * Math.sin(E.t * 14 + this.fase)));
+    const r = this.r * (.45 + .55 * Math.max(0, this.vida));
+    disco(this.x, this.y, r * 3, rgb(this.color, a / 5));
+    disco(this.x, this.y, r * 1.7, rgb(this.color, a / 2));
+    disco(this.x, this.y, r, rgb(this.color, a));
+  }
+}
+const estrellas = Array.from({ length: 165 }, () => [Math.random(), rand(12, H * .68), rand(0, TAU), rand(1.2, 3.8), Math.random() < .25 ? 2 : 1]);
+const luciernagas = Array.from({ length: 28 }, () => [Math.random(), rand(H * .22, H * .84), rand(0, TAU), rand(.35, .95), rand(1.4, 3.2), rand(1.8, 3.2)]);
+const polvo = arr(850 * 4, (_, i) => i % 4 === 0 ? Math.random() : i % 4 === 1 ? rand(0, H) : i % 4 === 2 ? rand(0, TAU) : rand(6, 21));
+
+function fondo() {
+  const p = E.paleta, t = E.t, hor = H * .78;
+  const cielo = g.createLinearGradient(0, 0, 0, H);
+  cielo.addColorStop(0, "#04060e"); cielo.addColorStop(.78, "#0b0f1c"); cielo.addColorStop(1, "#030508");
+  g.fillStyle = cielo; g.fillRect(0, 0, W, H);
+  for (const [r, a] of [[260, .06], [190, .08], [120, .1]]) disco(W / 2, H * .48, r, rgb(p.aura, a * 4));
+  // luna creciente
+  const lx = W * .12, ly = H * .34;
+  disco(lx, ly, 62, "rgba(145,165,215,.06)"); disco(lx, ly, 38, "rgba(145,165,215,.11)");
+  disco(lx, ly, 18, "#aaa9a4"); disco(lx + 8, ly - 5, 16, "#0a0e1c");
+  for (const [x, y, f, v, r] of estrellas) {
+    const c = (110 + 135 * (.45 + .55 * Math.sin(t * v + f))) | 0;
+    g.fillStyle = `rgb(${c},${c},${Math.min(255, c + 18)})`;
+    g.fillRect(x * W, y, r, r);
+  }
+  // constelación de corazón
+  const nodos = Array.from({ length: 14 }, (_, i) => { const [x, y] = corazon(i / 14 * TAU); return [W * .84 + x * 3.4, H * .32 + y * 3.4]; });
+  g.strokeStyle = rgb(mix([35,45,70], p.medio, .32 * (.55 + .45 * Math.sin(t * 1.6))));
+  g.lineWidth = 1; g.beginPath(); nodos.forEach(([x, y]) => g.lineTo(x, y)); g.closePath(); g.stroke();
+  nodos.forEach(([x, y], i) => disco(x, y, 2, rgb(mix([200,215,245], p.luz, .45 * (.6 + .4 * Math.sin(t * 2.5 + i * .7))))));
+  // estrella fugaz
+  if (fugaz) {
+    const { x, y, v } = fugaz;
+    g.strokeStyle = rgb([255,255,255], 1 - v); g.beginPath(); g.moveTo(x + v * 300, y + v * 120); g.lineTo(x + v * 300 - 70, y + v * 120 - 28); g.stroke();
+  }
+  // pradera
+  const onda = x => hor + Math.sin(x * .008 + .6) * 8 + Math.cos(x * .017) * 4;
+  g.beginPath(); g.moveTo(0, H);
+  for (let x = 0; x <= W + 20; x += 20) g.lineTo(x, onda(x));
+  g.lineTo(W, H); g.fillStyle = "#060a0e"; g.fill();
+  g.strokeStyle = "#18302a"; g.lineWidth = 2; g.stroke();
+  g.globalCompositeOperation = "lighter";
+  for (const [x, y, f, fr, fl, r] of luciernagas) {
+    const a = (.5 + .5 * Math.sin(t * fl + f)) ** 1.8 * .85;
+    const px = x * W + Math.sin(t * fr + f) * 30, py = y + Math.cos(t * fr + f * 2) * 24;
+    disco(px, py, r * 4, rgb(p.luz, a / 6)); disco(px, py, r * 2, rgb([180,245,160], a / 2)); disco(px, py, r, rgb([255,252,225], a));
+  }
+  g.globalCompositeOperation = "source-over";
+}
+
+// ---------- caja de regalo y mariposa ----------
+function poligono(color, ...pts) {
+  g.fillStyle = color; g.beginPath(); pts.forEach(([x, y]) => g.lineTo(x, y)); g.closePath(); g.fill();
+}
+function cajaAtras() {
+  const x = W / 2, y = H * .78 + 14;
+  poligono("#3a0520", [x - 170, y], [x + 170, y], [x + 200, y - 24], [x - 140, y - 24]);
+}
+function cajaFrente() {
+  const x = W / 2, y = H * .78 + 14;
+  g.fillStyle = "#e0206c"; g.fillRect(x - 170, y, 340, 100);
+  g.fillStyle = "#e8c77a"; g.fillRect(x - 22, y, 44, 100);
+  poligono("#9c0e46", [x + 170, y], [x + 200, y - 24], [x + 200, y + 76], [x + 170, y + 100]);
+  for (const [dx, dy] of [[-125, 30], [-80, 72], [75, 55], [125, 24], [115, 80]]) disco(x + dx, y + dy, 5, "#ffc2d8");
+  const k = smooth(0, 1, E.T);
+  if (k >= 1) return;
+  g.save(); g.globalAlpha = 1 - clamp((k - .5) * 2);
+  g.translate(x + k * 160, y - k * 300); g.rotate(k * .55);
+  g.fillStyle = "#ff3d86"; g.fillRect(-184, -30, 398, 32);
+  g.fillStyle = "#e8c77a"; g.fillRect(-22, -30, 44, 32);
+  g.strokeStyle = "#e8c77a"; g.lineWidth = 7;
+  for (const s of [-1, 1]) { g.beginPath(); g.ellipse(s * 30, -46, 30, 15, s * .35, 0, TAU); g.stroke(); }
+  disco(0, -36, 10, "#e8c77a"); g.restore();
+  if (!E.abierto) {
+    g.fillStyle = rgb([255,195,217], .45 + .55 * Math.abs(Math.sin(E.t * 1.7)));
+    g.font = "italic 24px Georgia"; g.textAlign = "center"; g.fillText("Toca el regalo", x, y - 90);
+  }
+}
+function mariposa() {
+  if (E.T < 3) return;
+  const t = E.t, f = .25 + .75 * Math.abs(Math.sin(t * 14));
+  g.save(); g.translate(W / 2 + Math.sin(t * .7) * 220, 330 + Math.cos(t * 1.1) * 70);
+  g.rotate(Math.sin(t * .7) * .3); g.scale(.6, .6); g.globalAlpha = clamp(E.T - 3);
+  for (const s of [-1, 1]) {
+    g.save(); g.scale(s * f, 1);
+    g.strokeStyle = "#5b7cfa"; g.lineWidth = 2.5;
+    g.fillStyle = "#1c2f9e"; g.beginPath(); g.moveTo(0, 0); g.bezierCurveTo(10, -30, 48, -44, 56, -16); g.bezierCurveTo(60, 0, 28, 8, 0, 2); g.fill(); g.stroke();
+    g.fillStyle = "#111d6b"; g.beginPath(); g.moveTo(0, 3); g.bezierCurveTo(26, 6, 46, 20, 34, 34); g.bezierCurveTo(22, 44, 6, 26, 0, 8); g.fill(); g.stroke();
+    g.restore();
+  }
+  g.fillStyle = "#8ea4ff"; g.fillRect(-2, -8, 4, 28); g.restore();
+}
+
+// ---------- modo ASCII con orientación de bordes ----------
+const mini = document.createElement("canvas"), mg = mini.getContext("2d", { willReadFrequently: true });
+function ascii() {
+  const cols = (W / 9) | 0, rows = (H / 13) | 0;
+  mini.width = cols; mini.height = rows; mg.drawImage(cv, 0, 0, cols, rows);
+  const d = mg.getImageData(0, 0, cols, rows).data;
+  const L = arr(cols * rows, (_, i) => .299 * d[i * 4] + .587 * d[i * 4 + 1] + .114 * d[i * 4 + 2]);
+  g.fillStyle = "#06070c"; g.fillRect(0, 0, W, H);
+  g.font = "bold 12px monospace"; g.textAlign = "left";
+  for (let i = 0; i < L.length; i++) {
+    if (L[i] <= 18) continue;
+    const gx = (L[i + 1] - L[i - 1]) / 2 || 0, gy = (L[i + cols] - L[i - cols]) / 2 || 0;
+    const n = clamp((L[i] - 18) / 197);
+    const ang = (Math.atan2(gy, gx) * 180 / Math.PI + 450) % 180;
+    const ch = Math.hypot(gx, gy) > 26 && n < .86 ? "-/|\\"[(ang / 45) | 0] : ".:-=+*#%@"[(n * 8) | 0];
+    g.fillStyle = `rgb(${d[i * 4] * 1.38 + 20},${d[i * 4 + 1] * 1.38 + 20},${d[i * 4 + 2] * 1.38 + 20})`;
+    g.fillText(ch, (i % cols) * 9, ((i / cols) | 0) * 13 + 11);
+  }
+}
+
+// ---------- caja de música ----------
+const MELODIA = [76,79,83,81,79,76,74,76,79,76,74,71,72,74,76,79];
+let audio = null, paso = 0, reloj = 0;
+function nota(m) {
+  const o = audio.createOscillator(), v = audio.createGain(), t = audio.currentTime;
+  o.frequency.value = 440 * 2 ** ((m - 69) / 12);
+  v.gain.setValueAtTime(0, t); v.gain.linearRampToValueAtTime(.14, t + .01); v.gain.exponentialRampToValueAtTime(.001, t + 1.5);
+  o.connect(v).connect(audio.destination); o.start(t); o.stop(t + 1.6);
+}
+
+// ---------- interacción ----------
+function abrir() {
+  if (E.abierto) return;
+  E.abierto = true; E.T = 0; E.life = .03; E.pausa = false;
+  try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch (e) { audio = null; }
+  for (let i = 0; i < 90; i++) chispas.push(new Chispa(W / 2 + rand(-120, 120), H * .78, E.paleta.luz, 4));
+}
+function latidoCorazon() {
+  for (let i = 0; i < 72; i++) {
+    const [x, y] = corazon(i / 72 * TAU);
+    const c = new Chispa(W / 2 + x * 4.5, H * .41 + y * 4.5, i % 2 ? E.paleta.luz : E.paleta.destello, .55, 2.8);
+    c.vx = x * 1.4; c.vy = y * 1.4 - 8; c.dec = .55; chispas.push(c);
+  }
+}
+function reiniciar() { E.abierto = false; E.T = 0; E.life = .03; chispas = []; document.getElementById("txt").style.opacity = 0; }
+function local(e) {
+  const r = cv.getBoundingClientRect();
+  return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height];
+}
+cv.addEventListener("pointermove", e => {
+  const [x, y] = local(e);
+  if (E.mx > -999) E.viento = clamp(E.viento + (x - E.mx) * .15, -30, 30);
+  E.mx = x; E.my = y;
+  if (E.abierto && !E.pausa && Math.random() < .35) chispas.push(new Chispa(x, y, E.paleta.luz, .45, 1.8));
+});
+cv.addEventListener("pointerleave", () => { E.mx = E.my = -999; });
+cv.addEventListener("pointerdown", e => {
+  if (!E.abierto) return abrir();
+  const [x, y] = local(e);
+  for (let i = 0; i < 18; i++) chispas.push(new Chispa(x, y, E.paleta.destello, 1.1));
+});
+
+const ACCIONES = [
+  ["Corazón", "c", latidoCorazon],
+  ["Ramo o uno", "b", () => E.ramo = !E.ramo],
+  ["Eterna o ciclo", "m", () => E.eterna = !E.eterna],
+  ["Arte ASCII", "a", () => E.ascii = !E.ascii],
+  ["Música", "s", () => E.musica = !E.musica],
+  ["Pausa", "p", () => E.pausa = !E.pausa],
+  ["Cerrar regalo", "r", reiniciar]
+];
+const nav = document.getElementById("nav");
+function boton(texto, accion, etiqueta) {
+  const b = document.createElement("button");
+  b.textContent = texto; b.title = etiqueta; b.setAttribute("aria-label", etiqueta); b.onclick = accion; nav.append(b); return b;
+}
+PALETAS.forEach((p, i) => {
+  const b = boton("", () => E.paleta = p, `${p.nombre} (${i + 1})`);
+  b.className = "color"; b.style.background = rgb(p.medio);
+});
+ACCIONES.forEach(([n, k, f]) => boton(n, f, `${n} (${k.toUpperCase()})`));
+addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (k === "enter" && e.target === cv) abrir();
+  if (PALETAS[k - 1]) E.paleta = PALETAS[k - 1];
+  ACCIONES.find(a => a[1] === k)?.[2]();
+  if (k === "arrowleft") { E.eterna = false; E.life = (E.life + .975) % 1; }
+  if (k === "arrowright") { E.eterna = false; E.life = (E.life + .025) % 1; }
+});
+
+// ---------- bucle principal ----------
+function ajustar() {
+  const r = cv.getBoundingClientRect();
+  W = Math.round(clamp(H * r.width / Math.max(1, r.height), 660, 1600));
+  cv.width = W; cv.height = H; cv.style.objectFit = "contain";
+}
+addEventListener("resize", ajustar);
+document.getElementById("titulo").textContent = TITULO;
+document.getElementById("msg").textContent = MENSAJE;
+
+let antes = performance.now();
+function cuadro(ahora) {
+  const dt = Math.min((ahora - antes) / 1000, .05); antes = ahora;
+  if (!E.pausa) {
+    E.t += dt;
+    if (E.abierto) {
+      E.T += dt;
+      // en modo eterno la vida sube hasta la floración y se queda ahí
+      if (!E.eterna) E.life = (E.life + dt / 28) % 1;
+      else E.life = E.life < .6 ? Math.min(.6, E.life + dt / 16) : Math.max(.6, E.life - dt * .12);
+      if (E.musica && audio) {
+        reloj += dt;
+        if (reloj >= .42) {
+          reloj = 0; const m = MELODIA[paso % 16]; nota(m);
+          if (paso % 4 === 0) nota(m - 24);
+          paso++;
+        }
+      }
+      if (E.T > 6) document.getElementById("txt").style.opacity = 1;
+    }
+    E.viento *= Math.max(0, 1 - dt * 1.5);
+    if (!fugaz && Math.random() < dt / 9) fugaz = { x: rand(0, W * .6), y: rand(40, 220), v: 0 };
+    if (fugaz && (fugaz.v += dt) > 1) fugaz = null;
+  }
+  const viento = Math.sin(E.t * 1.15) * 6.5 + Math.cos(E.t * .65) * 3.5 + E.viento;
+  fondo(); cajaAtras(); monticulo();
+
+  const img = g.getImageData(0, 0, W, H); pix = img.data; PH = H;
+  for (let i = 0; i < polvo.length; i += 4) {
+    const f = polvo[i + 2];
+    const x = ((polvo[i] * W + Math.sin(E.t * .65 + f) * 22 + viento * 1.8) % W + W) % W;
+    const y = ((polvo[i + 1] - E.t * polvo[i + 3] + Math.cos(E.t * 1.05 + f) * 8) % H + H) % H;
+    punto(x, y, E.paleta.sombra, E.paleta.medio, E.paleta.destello, clamp(.14 + .2 * Math.sin(E.t * 2.1 + f), .04, .42), false);
+  }
+  if (E.abierto) (E.ramo ? ramo : [central]).forEach(f => f.dibujar(viento));
+  relleno(viento);
+  g.putImageData(img, 0, 0);
+
+  cajaFrente(); mariposa();
+  if (!E.pausa) chispas = chispas.filter(c => (c.mover(dt, viento), c.vida > 0));
+  g.globalCompositeOperation = "lighter"; chispas.forEach(c => c.dibujar()); g.globalCompositeOperation = "source-over";
+  if (E.ascii) ascii();
+  requestAnimationFrame(cuadro);
+}
+ajustar();
+requestAnimationFrame(cuadro);
+</script>
+</body>
+</html>
